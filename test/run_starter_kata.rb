@@ -5,6 +5,7 @@
 # Prints the new kata's id on success; exits non-zero with a message otherwise.
 require 'json'
 require 'net/http'
+require 'socket'
 require 'uri'
 
 LANGUAGE = 'Bash, bats'
@@ -18,6 +19,35 @@ def post_json(host, port, path, args)
   reply = http.post(path, JSON.generate(args), 'Content-Type' => 'application/json')
   abort("POST #{host}#{path} answered #{reply.code}: #{reply.body[0, 500]}") unless reply.code == '200'
   JSON.parse(reply.body)
+end
+
+def services
+  # Answers [hostname, port] for every Service the chart installs, from the
+  # cyber-dojo-env ConfigMap every pod gets as its environment.
+  # Aborts when there are none, so a missing environment cannot pass as ready.
+  found = ENV.keys.sort.filter_map do |key|
+    name = key[/\ACYBER_DOJO_(\w+)_HOSTNAME\z/, 1] or next
+    [ENV.fetch(key), Integer(ENV.fetch("CYBER_DOJO_#{name}_PORT"))]
+  end
+  abort('no CYBER_DOJO_*_HOSTNAME in the environment') if found.empty?
+  found
+end
+
+def wait_until_routed(host, port)
+  # Returns once a TCP connection to host's Service opens, trying once a
+  # second; aborts with the last error after 30 tries. A pod passes its
+  # readiness probe, and helm --wait returns, before its Service routes to it.
+  last = nil
+  30.times do
+    begin
+      Socket.tcp(host, port, connect_timeout: 1) {}
+      return
+    rescue StandardError => e
+      last = "#{e.class}: #{e.message}"
+    end
+    sleep 1
+  end
+  abort("#{host}:#{port} not routed after 30s, last #{last}")
 end
 
 def post_run_tests(id, form)
@@ -34,6 +64,7 @@ def post_run_tests(id, form)
   JSON.parse(reply.body)
 end
 
+services.each { |host, port| wait_until_routed(host, port) }
 id = post_json('nginx', 80, '/creator/create.json',
                { type: 'kata', language_name: LANGUAGE, exercise_name: EXERCISE })['id']
 manifest = post_json('languages-start-points', 4524, '/manifest', { name: LANGUAGE })['manifest']
